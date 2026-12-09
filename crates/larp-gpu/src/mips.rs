@@ -2155,7 +2155,11 @@ fn compact(m: &mut Mips) -> Option<Vec<Group>> {
     };
     // The heaps of one texture each are full: what is taken in the pools.
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
-    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block()) {
+    // Past the card's target, the streaming pressure thins textures
+    // (`crate::cardmem`): space stranded in the heaps is then worth moving
+    // for even where it is a small share of them.
+    let card_over = crate::cardmem::last_figures().is_some_and(|f| f.used > f.target());
+    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
         return None;
     }
     let (sparse, free) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS)?;
