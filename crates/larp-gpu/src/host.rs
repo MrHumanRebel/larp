@@ -15070,18 +15070,7 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-/// The swap chain's own back buffers. Three, not two: with frame generation
-/// a title frame is two presents (the generated picture at once, the title's
-/// own half a frame later, `crate::dlssfg`'s pacer), and with two buffers a
-/// present waited for a buffer to come back from the screen, the title's
-/// thread with it, before it recorded its next frame: the card stood with no
-/// submission 3-6.5 ms a frame (18-22 ms in dense scenes). With three, 1.5-1.8
-/// ms (7-8 ms), for one more buffer of the window's size.
-const BUFFERS: u32 = 3;
-
-// A title frame of two presents (the generated picture and the title's own,
-// both in the air at its next present) leaves a buffer for the next.
-const _: () = assert!(BUFFERS > 2);
+const BUFFERS: u32 = 2;
 
 /// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
 /// frame generation owns it (`crate::slfg::buffers`).
