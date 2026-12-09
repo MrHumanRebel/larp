@@ -1523,6 +1523,7 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
     let direct = crate::heapfeed::direct_bytes();
     let [objects_direct, taken_direct] = crate::shadow::direct_uploads();
     if c.iter().all(|&v| v == 0) && waits == [0, 0] && direct == 0 && objects_direct == 0 && taken_direct == 0 {
@@ -9024,6 +9025,7 @@ impl Host {
     fn copies_to(&self, number: u64, copies: &[CopyRef<'_>], on_graphics: Option<&'static str>) {
         let graphics = on_graphics.is_some();
         let _zone = larp_tracy::zone!("copy_send");
+        crate::record_stats::requested(copies.len());
         if copies.is_empty() {
             return;
         }
