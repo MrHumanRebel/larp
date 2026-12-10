@@ -2291,7 +2291,8 @@ impl Shadow {
         });
         let buffer = match pooled {
             Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+            None => crate::copyheaps::buffer(size, |heap, offset| host()?.owned_title_buffer(size, Some((heap, offset))))
+                .or_else(|| host()?.owned_title_buffer(size, None))?,
         };
         let base = slot.as_ref().map_or(0, crate::wcslots::Slot::at);
         // (A shared buffer keeps the name its first copy gave it.)
@@ -2498,7 +2499,11 @@ impl Shadow {
                 let size = len.next_multiple_of(1 << 16);
                 let (buffer, direct) = match direct_buffer(size) {
                     Some(made) => made,
-                    None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None),
+                    None => (
+                        crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
+                            .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?,
+                        None,
+                    ),
                 };
                 crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
                 (buffer, direct, None)

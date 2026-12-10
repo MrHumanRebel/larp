@@ -391,6 +391,17 @@ pub(crate) fn pressure_tick(frame: u64) {
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
     }
+    if frame % 600 == 0 {
+        tracing::debug!(
+            level = p.level,
+            pool_mb = used >> 20,
+            budget_mb = budget >> 20,
+            refused,
+            card_over,
+            bands = BAND_CALLS.load(Relaxed),
+            "streaming pressure"
+        );
+    }
     if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
@@ -543,6 +554,40 @@ pub(crate) fn share_pool() -> bool {
         Some(&share) => share,
         None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
     })
+}
+
+/// Whether the small host copies are packed into heaps they share
+/// (`crate::copyheaps`): on an AMD card whose budget is under
+/// [`SHARE_UNDER`], on Windows ([`packs_on`]), where a committed buffer of
+/// 64 KiB takes 256 KiB. Packing saves memory and nothing else, so other
+/// cards make each copy committed. `LARP_PACK_COPIES=1` or `0` says it for
+/// the run, whatever the card.
+pub(crate) fn pack_copies() -> bool {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        });
+    // By the first figures there are, and then for the run, as
+    // [`share_pool`].
+    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_CARD.get() {
+        Some(&pack) => pack,
+        None => figures().is_some_and(|f| {
+            *BY_CARD.get_or_init(|| {
+                packs_on(crate::host::host().is_some_and(|h| h.is_amd()), crate::host::on_wine(), f.budget)
+            })
+        }),
+    })
+}
+
+/// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
+/// [`SHARE_UNDER`], on Windows' own driver. Under Wine the calls go to
+/// vkd3d-proton, whose small committed buffers were not measured, so there
+/// each copy stays committed (`LARP_PACK_COPIES=1` still packs them).
+fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
+    amd && !wine && budget < SHARE_UNDER
 }
 
 /// Parses `LARP_ALIAS_SHARE` using the shared switch words (case-insensitive,
@@ -745,6 +790,29 @@ mod tests {
     }
 
     #[test]
+    fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
+        let gb = |n: u64| n << 30;
+        // An 8 GB AMD card (a budget of about 6.5 to 7.4 GB): packed.
+        assert!(packs_on(true, false, gb(6) + (512 << 20)));
+        assert!(packs_on(true, false, gb(10) - 1));
+        // A larger AMD card, and any other vendor's: as before.
+        assert!(!packs_on(true, false, gb(10)));
+        assert!(!packs_on(true, false, gb(15)));
+        assert!(!packs_on(false, false, gb(6)));
+        assert!(!packs_on(false, false, gb(23)));
+    }
+
+    #[test]
+    fn copies_are_not_packed_by_default_under_wine() {
+        let gb = |n: u64| n << 30;
+        // The same 8 GB AMD card under vkd3d-proton: not measured there, so
+        // as before.
+        assert!(!packs_on(true, true, gb(6) + (512 << 20)));
+        assert!(!packs_on(true, true, gb(10) - 1));
+        assert!(!packs_on(false, true, gb(6)));
+    }
+
+    #[test]
     fn alias_share_override_accepts_switch_words_and_whitespace() {
         for on in ["1", "true", "TRUE", "on", " yes ", " 1 "] {
             assert_eq!(parse_alias_share_override(Some(OsStr::new(on))), Some(true), "{on:?}");
@@ -755,5 +823,97 @@ mod tests {
         for auto in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
             assert_eq!(parse_alias_share_override(auto.map(OsStr::new)), None, "{auto:?}");
         }
+    }
+
+    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
+    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false };
+
+    fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
+        (0..frames).filter_map(|_| p.step(s)).collect()
+    }
+
+    #[test]
+    fn far_bands_are_thinned_first_and_the_nearest_last() {
+        for level in 0..=MOST_PRESSURE {
+            for band in 0..3 {
+                assert!(adaptive_drop(level, band) >= adaptive_drop(level, band + 1), "level {level} band {band}");
+            }
+            if level < MOST_PRESSURE {
+                for band in 0..=3 {
+                    assert!(adaptive_drop(level, band) <= adaptive_drop(level + 1, band));
+                }
+            }
+        }
+        assert_eq!((0..=3).map(|b| adaptive_drop(0, b)).collect::<Vec<_>>(), [0, 0, 0, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(1, b)).collect::<Vec<_>>(), [1, 1, 0, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(MOST_PRESSURE, b)).collect::<Vec<_>>(), [2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn a_card_with_room_is_never_thinned() {
+        let mut p = Pressure::default();
+        assert!(run(&mut p, CALM, 10_000).is_empty());
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false }, 10_000).is_empty());
+        assert_eq!(p.level, 0);
+    }
+
+    #[test]
+    fn refusals_raise_fast_and_calm_lowers_slowly() {
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        // Held at the most.
+        assert!(run(&mut p, PRESSED, 1000).is_empty());
+        // A full pool that takes what it asks for holds the level.
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
+        assert_eq!(run(&mut p, CALM, 1), [3]);
+        // The card past its target presses as refusals do.
+        let mut q = Pressure::default();
+        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
+    }
+
+    #[test]
+    fn a_small_cards_target_leaves_a_thirty_second_of_its_budget() {
+        let f = |budget: u64| Figures { budget, system: budget, used: 0 };
+        // A 6 GB laptop's budget: 5226 MB, the target 163 MB under it.
+        assert_eq!(f(5226 << 20).target() >> 20, 5226 - 5226 / 32 - 1);
+        // A small budget keeps the least margin.
+        assert_eq!(f(4096 << 20).target(), (4096 - 160) << 20);
+        // A large one a thirty-second.
+        assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
+    }
+
+    #[test]
+    fn the_card_past_its_target_thins_far_bands_only_and_holds() {
+        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true };
+        let mut p = Pressure::default();
+        // Raised to the card's most and held there, however long.
+        assert_eq!(run(&mut p, OVER, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
+        // Refusals raise past it; the card past its target alone then
+        // lowers back to its most, not below.
+        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true };
+        assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
+        let levels = run(&mut p, OVER, 1_000_000);
+        assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
+        assert!(levels.iter().all(|&l| l >= CARD_OVER_MOST));
+    }
+
+    #[test]
+    fn a_lowering_undone_soon_after_asks_for_a_longer_calm() {
+        let mut p = Pressure::default();
+        run(&mut p, PRESSED, RAISE_FRAMES * 2);
+        assert_eq!(p.level, 2);
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [1]);
+        // Pressed again at once: a bounce.
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [2]);
+        assert_eq!(p.bounces, 1);
+        assert!(run(&mut p, CALM, LOWER_FRAMES * 2 - 1).is_empty());
+        assert_eq!(run(&mut p, CALM, 1), [1]);
+        // Bounces are bounded.
+        for _ in 0..10 {
+            run(&mut p, PRESSED, RAISE_FRAMES);
+            run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
+        }
+        assert!(p.bounces <= MOST_BOUNCES);
     }
 }
