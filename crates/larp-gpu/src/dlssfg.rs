@@ -2733,8 +2733,14 @@ fn present_to(swap_chain: &IDXGISwapChain3) {
     let _zone = larp_tracy::zone!("frame generation: swap chain Present");
     let called = Instant::now();
     crate::submitzones::present_called(called);
-    // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-    crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
+    // Serialized against the graphics queue's submissions
+    // (`Host::graphics_queue_lock`, driver-internal queue races #4785 / #2568).
+    let presented = match crate::host::host() {
+        Some(host) => host.present_swap_chain(swap_chain),
+        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+        None => unsafe { swap_chain.Present(0, crate::host::present_flags()) },
+    };
+    crate::host::presented(presented);
     let part = if PACING.with(std::cell::Cell::get) {
         crate::submitzones::PRESENT_PACER
     } else {
