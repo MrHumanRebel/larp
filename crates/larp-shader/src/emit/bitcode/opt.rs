@@ -72,7 +72,10 @@ pub const FIRST: u32 = 32;
 /// Unsigned address clamps and masks that integer bounds show cannot
 /// change a value go (from the VODKA fork, skuza-oss/vodka).
 pub const INT_RANGE: u32 = 128;
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE;
+/// Native bitfield extracts, lane counts and uniform broadcasts in place of
+/// their emulation (from the VODKA fork, skuza-oss/vodka).
+pub const IDIOMS: u32 = 1024;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -2146,6 +2149,333 @@ impl Module {
         Some((reg(0)?, reg(2)?, reg(3)?))
     }
 
+    fn fold_idiom(&mut self, i: u32, uniform: &[bool], changed: &mut bool) -> Option<V> {
+        if let Some((opcode, width, offset, value)) = self.bitfield_extract(i) {
+            let ty = self.int(32);
+            let sig = self.func_ty(ty, vec![ty; 4]);
+            let V::Func(f) = self.function("dx.op.tertiary.i32", sig, Some(Attr::ReadNone), false)
+            else {
+                unreachable!()
+            };
+            let code = self.i32(opcode);
+            let width = self.i32(width);
+            self.insts[i as usize].op = Op::Call(f, vec![code, width, offset, value]);
+            *changed = true;
+            return None;
+        }
+        if let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op
+            && let Some(x) = self.lane_count_pair(a, b)
+        {
+            return self.replace_with_umin(i, x, 64, changed);
+        }
+        let v = V::Inst(i);
+        if false // the f16 round trip needs FAST_FP, not ported
+            && let Some(bits) = self.unary_arg(v, "dx.op.legacyF16ToF32", 131)
+        {
+            return self.widened_half_source(bits);
+        }
+        if let Some(bits) = self.unary_arg(v, "dx.op.unaryBits.i32", 31) {
+            if let Some((32, bits)) = self.int_k(bits) {
+                return Some(self.i32(bits.count_ones()));
+            }
+            if let Some(x) = self.countbits_clamp(bits) {
+                return self.replace_with_umin(i, x, 32, changed);
+            }
+            let n = self.low_ones_width(bits)?;
+            return (self.unsigned_max(n, 32, 6) <= 31).then_some(n);
+        }
+        let x = self
+            .unary_arg(v, "dx.op.waveReadLaneFirst.i32", 118)
+            .or_else(|| {
+                let &[opcode, x, _] = self.call_args(v, "dx.op.waveReadLaneAt.i32")? else {
+                    return None;
+                };
+                (self.int_value(opcode) == Some(117)).then_some(x)
+            })?;
+        // Every legal source lane has the same value. The DXIL result is
+        // undefined on inactive sources and helpers. In particular, replacing
+        // both reads of a uniform value in the ballot + helper fallback lets the
+        // selects collapse and leaves any independent ballot users intact.
+        self.uniform_value(x, uniform).then_some(x)
+    }
+
+    /// Track values that agree even when lanes arrive by different paths.
+    /// A join of distinct values, an input, or a lane-dependent call is unknown.
+    fn uniform_inst(&self, i: u32, uniform: &[bool], read_only: bool, ff: &FixedFuncs) -> bool {
+        let same = |v| self.uniform_value(v, uniform);
+        match &self.insts[i as usize].op {
+            Op::Bin(_, a, b) | Op::Cmp(_, a, b) => same(*a) && same(*b),
+            Op::Cast(_, a) | Op::Extract(a, _) => same(*a),
+            Op::Select(c, a, b) => same(*c) && same(*a) && same(*b),
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize]
+                    .name
+                    .strip_prefix("dx.op.")
+                    .unwrap_or("");
+                match name.split_once('.').map_or(name, |(class, _)| class) {
+                    "unary" => {
+                        // Derivatives depend on neighbouring lanes even with readnone.
+                        args.first()
+                            .and_then(|&code| self.int_value(code))
+                            .is_some_and(|code| matches!(code, 6..=7 | 12..=29))
+                            && args.iter().copied().all(same)
+                    }
+                    "binary"
+                    | "tertiary"
+                    | "unaryBits"
+                    | "isSpecialFloat"
+                    | "legacyF16ToF32"
+                    | "legacyF32ToF16"
+                    | "groupId"
+                    | "createHandleFromBinding"
+                    | "createHandleFromHeap"
+                    | "annotateHandle"
+                    | "cbufferLoadLegacy" => args.iter().copied().all(same),
+                    "rawBufferLoad" | "bufferLoad" if self.fixed_read(i, read_only, ff) => {
+                        // Raw loads have an unused element offset, represented by undef.
+                        args.iter().enumerate().all(|(n, &v)| same(v)
+                            || (n == 3 && name.starts_with("rawBufferLoad.")
+                                && matches!(v, V::Const(c) if self.consts[c as usize].1 == Const::Undef)))
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Recognise the two-instruction forms of a narrow bitfield extract.
+    /// Keep the operation in the same block and preserve its i32 result.
+    fn bitfield_extract(&mut self, i: u32) -> Option<(u32, u32, V, V)> {
+        if self.int_bits(self.insts[i as usize].ty) != Some(32) {
+            return None;
+        }
+        let shift = |v| match self.int_k(v) {
+            Some((32, n @ 0..=31)) => Some(n as u32),
+            _ => None,
+        };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::And, a, b) => {
+                let (x, bits) = self
+                    .int_k(b)
+                    .map(|bits| (a, bits))
+                    .or_else(|| self.int_k(a).map(|bits| (b, bits)))?;
+                let (32, bits) = bits else { return None };
+                let width = bits.trailing_ones();
+                if !(1..=31).contains(&width) || mask(width) != bits {
+                    return None;
+                }
+                let &Op::Bin(Bin::LShr, value, offset) = self.op_of(x)? else {
+                    return None;
+                };
+                // Unlike a plain shift, Ubfe takes its offset modulo 32.
+                (self.unsigned_max(offset, 32, 6) <= 31).then_some((52, width, offset, value))
+            }
+            Op::Bin(right @ (Bin::LShr | Bin::AShr), x, r) => {
+                let &Op::Bin(Bin::Shl, value, l) = self.op_of(x)? else {
+                    return None;
+                };
+                let (l, r) = (shift(l)?, shift(r)?);
+                if l == 0 || r < l {
+                    return None;
+                }
+                let opcode = if right == Bin::AShr { 51 } else { 52 };
+                Some((opcode, 32 - r, self.i32(r - l), value))
+            }
+            _ => None,
+        }
+    }
+
+    fn countbits_clamp(&self, bits: V) -> Option<V> {
+        let &Op::Select(test, full, partial) = self.op_of(bits)? else {
+            return None;
+        };
+        let x = self.at_least_32(test)?;
+        let n = self.low_ones_width(partial)?;
+        if self.int_k(full) != Some((32, u32::MAX.into())) {
+            return None;
+        }
+        if self.and_mask(n, 31) == Some(x) || (n == x && self.unsigned_max(x, 32, 6) <= 31) {
+            return Some(x);
+        }
+        // Reuse may have narrowed (x & 63) & 31 to x & 31.
+        let base = self.and_mask(x, 63)?;
+        (self.and_mask(n, 31) == Some(base)).then_some(x)
+    }
+
+    fn lane_count_pair(&self, a: V, b: V) -> Option<V> {
+        for (low, high) in [(a, b), (b, a)] {
+            let candidate = |low, high| {
+                let y = self.match_mbcnt_clamped_32(high)?;
+                let &Op::Select(test, zero, sub) = self.op_of(y)? else {
+                    return None;
+                };
+                let &Op::Bin(Bin::Sub, x, n) = self.op_of(sub)? else {
+                    return None;
+                };
+                let clamped = self.match_mbcnt_clamped_32(low) == Some(x);
+                if !clamped && !(low == x && self.unsigned_max(x, 32, 6) <= 32) {
+                    return None;
+                }
+                let low_half = match *self.op_of(test)? {
+                    Op::Cmp(pred::IULT, v, k) | Op::Cmp(pred::IUGT, k, v) => {
+                        v == x && self.int_k(k) == Some((32, 32))
+                    }
+                    Op::Cmp(pred::IULE, v, k) | Op::Cmp(pred::IUGE, k, v) => {
+                        v == x && self.int_k(k) == Some((32, 31))
+                    }
+                    _ => false,
+                };
+                (low_half && self.int_k(n) == Some((32, 32)) && self.int_k(zero) == Some((32, 0)))
+                    .then_some(x)
+            };
+            if let Some(x) = candidate(low, high) {
+                return Some(x);
+            }
+        }
+        None
+    }
+
+    fn low_ones_width(&self, v: V) -> Option<V> {
+        let &Op::Bin(Bin::Sub, shifted, one) = self.op_of(v)? else {
+            return None;
+        };
+        let &Op::Bin(Bin::Shl, base, n) = self.op_of(shifted)? else {
+            return None;
+        };
+        (self.int_k(one) == Some((32, 1)) && base == one).then_some(n)
+    }
+
+    fn replace_with_umin(&mut self, i: u32, x: V, limit: u32, changed: &mut bool) -> Option<V> {
+        if self.unsigned_max(x, 32, 8) <= u64::from(limit) {
+            return Some(x);
+        }
+        let ty = self.int(32);
+        let ty = self.func_ty(ty, vec![ty; 3]);
+        let V::Func(f) = self.function("dx.op.binary.i32", ty, Some(Attr::ReadNone), false) else {
+            unreachable!()
+        };
+        let code = self.i32(40);
+        let k = self.i32(limit);
+        self.insts[i as usize].op = Op::Call(f, vec![code, x, k]);
+        *changed = true;
+        None
+    }
+
+    fn unary_arg(&self, v: V, name: &str, opcode: i64) -> Option<V> {
+        let &[code, x] = self.call_args(v, name)? else {
+            return None;
+        };
+        (self.int_value(code) == Some(opcode)).then_some(x)
+    }
+
+    fn uniform_value(&self, v: V, uniform: &[bool]) -> bool {
+        match v {
+            V::Const(c) => self.consts[c as usize].1 != Const::Undef,
+            V::Inst(i) => uniform[i as usize],
+            _ => false,
+        }
+    }
+
+    /// The widening conversion consumes only the low half of its operand.
+    fn widened_half_source(&self, bits: V) -> Option<V> {
+        let bits = self.and_mask(bits, 0xffff).unwrap_or(bits);
+        if let Some(&Op::Bin(Bin::LShr, packed, shift)) = self.op_of(bits)
+            && self.int_value(shift) == Some(16)
+        {
+            let high = |v| match self.op_of(v) {
+                Some(&Op::Bin(Bin::Shl, x, n)) if self.int_value(n) == Some(16) => {
+                    self.rounded_half_source(x)
+                }
+                _ => None,
+            };
+            return match self.op_of(packed) {
+                Some(&Op::Bin(Bin::Or, a, b)) => [(a, b), (b, a)].into_iter().find_map(|(a, b)| {
+                    (self.unsigned_max(b, 32, 6) <= 0xffff)
+                        .then(|| high(a))
+                        .flatten()
+                }),
+                _ => high(packed),
+            };
+        }
+        if let Some(&Op::Bin(Bin::Or, a, b)) = self.op_of(bits) {
+            return [(a, b), (b, a)].into_iter().find_map(|(a, b)| {
+                self.rounded_half_source(a)
+                    .filter(|_| self.low_bits_zero(b, 16, 6))
+            });
+        }
+        self.rounded_half_source(bits)
+    }
+
+    fn and_mask(&self, v: V, k: u32) -> Option<V> {
+        let &Op::Bin(Bin::And, a, b) = self.op_of(v)? else {
+            return None;
+        };
+        [(a, b), (b, a)]
+            .into_iter()
+            .find_map(|(a, b)| (self.int_k(b) == Some((32, k.into()))).then_some(a))
+    }
+
+    /// The comparison of an unsigned value against 32, with the true side
+    /// taken at 32 and above.
+    fn at_least_32(&self, test: V) -> Option<V> {
+        match *self.op_of(test)? {
+            Op::Cmp(pred::IUGE, x, n) | Op::Cmp(pred::IULE, n, x)
+                if self.int_k(n) == Some((32, 32)) =>
+            {
+                Some(x)
+            }
+            Op::Cmp(pred::IUGT, x, n) | Op::Cmp(pred::IULT, n, x)
+                if self.int_k(n) == Some((32, 31)) =>
+            {
+                Some(x)
+            }
+            _ => None,
+        }
+    }
+
+    fn match_mbcnt_clamped_32(&self, v: V) -> Option<V> {
+        let V::Inst(idx) = v else {
+            return None;
+        };
+        match &self.insts[idx as usize].op {
+            Op::Select(cond, t, f) => {
+                let V::Inst(ci) = *cond else { return None };
+                let Op::Cmp(p, x, k) = self.insts[ci as usize].op else {
+                    return None;
+                };
+                if self.int_k(k) != Some((32, 32)) {
+                    return None;
+                }
+                match p {
+                    pred::IUGE if self.int_k(*t) == Some((32, 32)) && *f == x => Some(x),
+                    pred::IULT if self.int_k(*f) == Some((32, 32)) && *t == x => Some(x),
+                    _ => None,
+                }
+            }
+            Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.binary.i32" => {
+                let [op_v, a, b] = args.as_slice() else {
+                    return None;
+                };
+                if self.int_k(*op_v) != Some((32, 40)) {
+                    return None;
+                }
+                if self.int_k(*b) == Some((32, 32)) {
+                    Some(*a)
+                } else if self.int_k(*a) == Some((32, 32)) {
+                    Some(*b)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn rounded_half_source(&self, v: V) -> Option<V> {
+        self.unary_arg(v, "dx.op.legacyF32ToF16", 130)
+    }
+
     /// What kind of instruction `i` is for merging.
     fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
@@ -2171,7 +2501,7 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, _) => effects.get(*f as usize).copied().unwrap_or_else(|| effect(&self.funcs[*f as usize])),
         }
     }
 
@@ -2283,6 +2613,10 @@ impl Module {
         }
         let tree = self.dominator_tree();
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
+        // [`IDIOMS`]: which values every lane shares, as the walk goes.
+        let immutable_reads = passes & IDIOMS != 0 && !self.stores_to_buffers();
+        let idiom_funcs = (passes & IDIOMS != 0).then(|| self.fixed_funcs());
+        let mut uniform = (passes & IDIOMS != 0).then(|| vec![false; self.insts.len()]);
         let raw_buf_load_fn: Vec<bool> = self
             .funcs
             .iter()
@@ -2490,6 +2824,15 @@ impl Module {
                     repl[i as usize] = Some(v);
                     changed = true;
                     continue;
+                }
+                if let Some(uniform) = &mut uniform {
+                    if let Some(v) = self.fold_idiom(i, uniform, &mut changed) {
+                        repl[i as usize] = Some(v);
+                        changed = true;
+                        continue;
+                    }
+                    let ff = idiom_funcs.as_ref().expect("fixed_funcs built for IDIOMS");
+                    uniform[i as usize] = self.uniform_inst(i, uniform, immutable_reads, ff);
                 }
                 let class = self.class(effects, i);
                 let unchanging = match class {
@@ -3682,7 +4025,7 @@ impl Module {
     fn has_effect(&self, effects: &[Effect], i: u32) -> bool {
         match &self.insts[i as usize].op {
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
-            Op::Call(f, _) => effects[*f as usize] == Effect::Writes,
+            Op::Call(f, _) => effects.get(*f as usize).copied().unwrap_or_else(|| effect(&self.funcs[*f as usize])) == Effect::Writes,
             _ => false,
         }
     }
