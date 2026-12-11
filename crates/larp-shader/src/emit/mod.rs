@@ -188,6 +188,8 @@ pub fn loop_report() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
+///   256 the host's float multiply for the legacy multiply family
+///   ([`FAST_MUL_LEGACY`]): not exact.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -205,7 +207,27 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    parsed.map_or(bitcode::opt::ALL, |n| n & bitcode::opt::ALL)
+    let all = bitcode::opt::ALL | FAST_MUL_LEGACY;
+    parsed.map_or(all, |n| n & all)
+}
+
+/// [`shader_opt`]'s bit for the legacy multiply family (`v_mul_legacy_f32`,
+/// `v_mac_legacy_f32`, `v_mad_legacy_f32`) as the host's plain float
+/// multiply, where neither factor looks as if it may be an infinity or NaN
+/// (`Module::may_be_non_finite`) and the program tests no float's class:
+/// `0 x inf` is then NaN, not 0, where the heuristic is wrong. The legacy
+/// rule cost a compare pair, an or and a select per multiply: the hottest
+/// mesh programs of a city frame run 861 and 384 of them, and their GPU
+/// time fell 20% and 11% without (RTX 3060 Laptop, series-s). From the
+/// VODKA fork (skuza-oss/vodka), which ships it on by default.
+pub(crate) const FAST_MUL_LEGACY: u32 = 256;
+
+#[test]
+fn shader_opt_has_the_fast_legacy_multiply_by_default() {
+    assert_ne!(parse_shader_opt(None) & FAST_MUL_LEGACY, 0);
+    assert_eq!(parse_shader_opt(Some("0x100")), FAST_MUL_LEGACY);
+    assert_eq!(parse_shader_opt(Some("255")) & FAST_MUL_LEGACY, 0);
+    assert_eq!(parse_shader_opt(Some("0")), 0);
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
