@@ -518,6 +518,7 @@ impl Module {
                 let mut reached = None;
                 if passes & FOLD != 0 {
                     changed |= self.retype_float_phis();
+                    changed |= self.collapse_invariant_wave_waterfalls();
                     let pruned = self.prune();
                     changed |= pruned;
                     if changed {
@@ -2474,6 +2475,534 @@ impl Module {
 
     fn rounded_half_source(&self, v: V) -> Option<V> {
         self.unary_arg(v, "dx.op.legacyF32ToF16", 130)
+    }
+
+    /// [`FOLD`]: collapses single-block `dx.op.waveReadLaneFirst` waterfall
+    /// self-loops whose match payload is loop-invariant (pure ALU / reads) and
+    /// whose match condition compares `waveReadLaneFirst`-scalarized tuple words
+    /// against the lane's own pre-loop tuple over `>= 64` iterations.
+    fn collapse_invariant_wave_waterfalls(&mut self) -> bool {
+        let n_blocks = self.blocks.len();
+        if n_blocks < 3 {
+            return false;
+        }
+        let effects = self.effects();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &s in successors(blk.term).iter() {
+                preds[s].push(b);
+            }
+        }
+        let mut uses = vec![0u32; self.insts.len()];
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize] += 1;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), _, _)) = blk.term {
+                uses[c as usize] += 1;
+            }
+        }
+
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut any = false;
+
+        for hdr in 1..n_blocks {
+            if preds[hdr].len() != 2 {
+                continue;
+            }
+            let pre = if preds[hdr][0] == hdr && preds[hdr][1] != hdr {
+                preds[hdr][1]
+            } else if preds[hdr][1] == hdr && preds[hdr][0] != hdr {
+                preds[hdr][0]
+            } else {
+                continue;
+            };
+            if !matches!(self.blocks[pre].term, Some(Term::Br(t)) if t == hdr) {
+                continue;
+            }
+            let Some(Term::CondBr(cond_v, t_blk, f_blk)) = self.blocks[hdr].term else {
+                continue;
+            };
+            let (cont_on_true, exit_b) = if t_blk == hdr && f_blk != hdr {
+                (true, f_blk)
+            } else if f_blk == hdr && t_blk != hdr {
+                (false, t_blk)
+            } else {
+                continue;
+            };
+            if self.blocks[hdr].phis.is_empty() {
+                continue;
+            }
+
+            // Ensure no writes or unsupported wave/quad ops inside `hdr`.
+            let effects_ok = self.blocks[hdr].body.iter().all(|&id| {
+                match self.class(&effects, id) {
+                    Effect::Pure | Effect::Reads => true,
+                    Effect::Lanes => self.wave_rlf_arg(V::Inst(id)).is_some(),
+                    Effect::Writes => false,
+                }
+            });
+            if !effects_ok {
+                continue;
+            }
+
+            let mut in_hdr = vec![false; self.insts.len()];
+            for &id in self.blocks[hdr].phis.iter().chain(&self.blocks[hdr].body) {
+                in_hdr[id as usize] = true;
+            }
+
+            let two_arm = |phi_id: u32| -> Option<(V, V)> {
+                let Op::Phi(inc) = &self.insts[phi_id as usize].op else {
+                    return None;
+                };
+                if inc.len() != 2 {
+                    return None;
+                }
+                if inc[0].1 == pre && inc[1].1 == hdr {
+                    Some((inc[0].0, inc[1].0))
+                } else if inc[1].1 == pre && inc[0].1 == hdr {
+                    Some((inc[1].0, inc[0].0))
+                } else {
+                    None
+                }
+            };
+
+            let mut counter: Option<(u32, u32, u32)> = None;
+            let mut acc_phis: Vec<(u32, u32)> = Vec::new();
+            let mut match_cond: Option<V> = None;
+            let mut phis_ok = true;
+            for &phi_id in &self.blocks[hdr].phis {
+                let Some((pre_v, back_v)) = two_arm(phi_id) else {
+                    phis_ok = false;
+                    break;
+                };
+                if let Some((w, 0)) = self.int_k(pre_v)
+                    && let V::Inst(next_id) = back_v
+                    && in_hdr[next_id as usize]
+                    && let Op::Bin(Bin::Add, a, b) = self.insts[next_id as usize].op
+                    && ((a == V::Inst(phi_id) && self.int_k(b) == Some((w, 1)))
+                        || (b == V::Inst(phi_id) && self.int_k(a) == Some((w, 1))))
+                {
+                    if counter.is_some() {
+                        phis_ok = false;
+                        break;
+                    }
+                    counter = Some((phi_id, w, next_id));
+                    continue;
+                }
+                let V::Inst(upd_id) = back_v else {
+                    phis_ok = false;
+                    break;
+                };
+                let Op::Select(sel_c, _, sel_f) = self.insts[upd_id as usize].op else {
+                    phis_ok = false;
+                    break;
+                };
+                if !in_hdr[upd_id as usize] || sel_f != V::Inst(phi_id) {
+                    phis_ok = false;
+                    break;
+                }
+                match match_cond {
+                    None => match_cond = Some(sel_c),
+                    Some(prev_c) if prev_c == sel_c => {}
+                    Some(_) => {
+                        phis_ok = false;
+                        break;
+                    }
+                }
+                acc_phis.push((phi_id, upd_id));
+            }
+            if !phis_ok {
+                continue;
+            }
+            let Some((i_phi, cnt_w, i_next)) = counter else {
+                continue;
+            };
+            if acc_phis.is_empty() != match_cond.is_none() {
+                continue;
+            }
+
+            let V::Inst(cond_id) = cond_v else {
+                continue;
+            };
+            let is_bound = |v: V| -> bool {
+                let V::Inst(id) = v else { return false };
+                let Op::Cmp(p, x, y) = self.insts[id as usize].op else {
+                    return false;
+                };
+                let next_v = V::Inst(i_next);
+                if cont_on_true {
+                    match (p, x == next_v, y == next_v) {
+                        (pred::IULT, true, false) => {
+                            self.int_k(y).is_some_and(|(w, k)| w == cnt_w && k >= 64)
+                        }
+                        (pred::IULE, true, false) => {
+                            self.int_k(y).is_some_and(|(w, k)| w == cnt_w && k >= 63)
+                        }
+                        (pred::IUGT, false, true) => {
+                            self.int_k(x).is_some_and(|(w, k)| w == cnt_w && k >= 64)
+                        }
+                        (pred::IUGE, false, true) => {
+                            self.int_k(x).is_some_and(|(w, k)| w == cnt_w && k >= 63)
+                        }
+                        _ => false,
+                    }
+                } else {
+                    match (p, x == next_v, y == next_v) {
+                        (pred::IUGE, true, false) => {
+                            self.int_k(y).is_some_and(|(w, k)| w == cnt_w && k >= 64)
+                        }
+                        (pred::IUGT, true, false) => {
+                            self.int_k(y).is_some_and(|(w, k)| w == cnt_w && k >= 63)
+                        }
+                        (pred::IULE, false, true) => {
+                            self.int_k(x).is_some_and(|(w, k)| w == cnt_w && k >= 64)
+                        }
+                        (pred::IULT, false, true) => {
+                            self.int_k(x).is_some_and(|(w, k)| w == cnt_w && k >= 63)
+                        }
+                        _ => false,
+                    }
+                }
+            };
+            let mut conjs = Vec::new();
+            let mut branch_ok = false;
+            match self.insts[cond_id as usize].op {
+                Op::Bin(Bin::And, ca, cb) if cont_on_true => {
+                    let no_match = if is_bound(cb) {
+                        Some(ca)
+                    } else if is_bound(ca) {
+                        Some(cb)
+                    } else {
+                        None
+                    };
+                    if let (Some(no_match), Some(mc)) = (no_match, match_cond) {
+                        self.flatten_bool_and(mc, &mut conjs, 0);
+                        let mut neg_conjs = Vec::new();
+                        if self.collect_negated_conjuncts(no_match, &mut neg_conjs, 0)
+                            && conjs.len() == neg_conjs.len()
+                            && conjs.iter().all(|c| neg_conjs.contains(c))
+                            && neg_conjs.iter().all(|c| conjs.contains(c))
+                        {
+                            branch_ok = true;
+                        }
+                    }
+                }
+                Op::Bin(Bin::Or, ca, cb) if !cont_on_true => {
+                    let pos_match = if is_bound(cb) {
+                        Some(ca)
+                    } else if is_bound(ca) {
+                        Some(cb)
+                    } else {
+                        None
+                    };
+                    if let Some(pm) = pos_match {
+                        self.flatten_bool_and(pm, &mut conjs, 0);
+                        if let Some(mc) = match_cond {
+                            let mut mc_conjs = Vec::new();
+                            self.flatten_bool_and(mc, &mut mc_conjs, 0);
+                            branch_ok = conjs.len() == mc_conjs.len()
+                                && conjs.iter().all(|c| mc_conjs.contains(c))
+                                && mc_conjs.iter().all(|c| conjs.contains(c));
+                        } else {
+                            branch_ok = !conjs.is_empty();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if !branch_ok {
+                continue;
+            }
+
+            let conjuncts_ok = conjs.iter().all(|&c| {
+                let V::Inst(cid) = c else { return false };
+                let Op::Cmp(pred::EQ, lhs, rhs) = self.insts[cid as usize].op else {
+                    return false;
+                };
+                let inv_lhs = !matches!(lhs, V::Inst(i) if in_hdr[i as usize]);
+                let inv_rhs = !matches!(rhs, V::Inst(i) if in_hdr[i as usize]);
+                (inv_rhs && self.strip_rlf_eq(&in_hdr, lhs, rhs, 0))
+                    || (inv_lhs && self.strip_rlf_eq(&in_hdr, rhs, lhs, 0))
+            });
+            if !conjuncts_ok {
+                continue;
+            }
+
+            if uses[i_phi as usize] != 1
+                || acc_phis.iter().any(|&(acc, _)| uses[acc as usize] != 1)
+            {
+                continue;
+            }
+
+            let mut is_upd = vec![false; self.insts.len()];
+            let mut roots = Vec::new();
+            for &(_, upd_id) in &acc_phis {
+                is_upd[upd_id as usize] = true;
+                let Op::Select(_, val_m, _) = self.insts[upd_id as usize].op else {
+                    unreachable!();
+                };
+                roots.push(val_m);
+            }
+            let mut ext_uses = vec![0u32; self.insts.len()];
+            for &id in self.blocks[hdr].phis.iter().chain(&self.blocks[hdr].body) {
+                ext_uses[id as usize] = uses[id as usize];
+            }
+            for &id in self.blocks[hdr].phis.iter().chain(&self.blocks[hdr].body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v
+                        && in_hdr[u as usize]
+                    {
+                        ext_uses[u as usize] -= 1;
+                    }
+                });
+            }
+            if let Term::CondBr(V::Inst(c), _, _) = self.blocks[hdr].term.unwrap()
+                && in_hdr[c as usize]
+            {
+                ext_uses[c as usize] -= 1;
+            }
+            if ext_uses[i_phi as usize] != 0
+                || ext_uses[i_next as usize] != 0
+                || acc_phis
+                    .iter()
+                    .any(|&(acc, _)| ext_uses[acc as usize] != 0)
+            {
+                continue;
+            }
+            for &id in &self.blocks[hdr].body {
+                if !is_upd[id as usize] && ext_uses[id as usize] > 0 {
+                    roots.push(V::Inst(id));
+                }
+            }
+
+            let mut hoist_mark = vec![false; self.insts.len()];
+            let mut stack = roots;
+            let mut payload_ok = true;
+            while let Some(v) = stack.pop() {
+                let V::Inst(id) = v else { continue };
+                if !in_hdr[id as usize] || hoist_mark[id as usize] {
+                    continue;
+                }
+                if matches!(self.insts[id as usize].op, Op::Phi(..))
+                    || is_upd[id as usize]
+                    || matches!(self.class(&effects, id), Effect::Lanes | Effect::Writes)
+                {
+                    payload_ok = false;
+                    break;
+                }
+                hoist_mark[id as usize] = true;
+                for_each_operand(&self.insts[id as usize].op, |op| stack.push(op));
+            }
+            if !payload_ok {
+                continue;
+            }
+
+            let hoisted: Vec<u32> = self.blocks[hdr]
+                .body
+                .iter()
+                .copied()
+                .filter(|&id| hoist_mark[id as usize])
+                .collect();
+            // Each lane now runs the payload with its own tuple: a heap
+            // handle made in it may differ between lanes.
+            let non_uniform = self.bool(true);
+            for &id in &hoisted {
+                if let Op::Call(f, args) = &mut self.insts[id as usize].op
+                    && self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                    && let Some(flag) = args.get_mut(3)
+                {
+                    *flag = non_uniform;
+                }
+            }
+            self.blocks[pre].body.extend(hoisted);
+            for &(_, upd_id) in &acc_phis {
+                let Op::Select(_, val_m, _) = self.insts[upd_id as usize].op else {
+                    unreachable!();
+                };
+                repl[upd_id as usize] = Some(val_m);
+            }
+
+            self.blocks[pre].term = Some(Term::Br(exit_b));
+            for &phi_id in &self.blocks[exit_b].phis {
+                if let Op::Phi(inc) = &mut self.insts[phi_id as usize].op {
+                    for (_, b) in inc.iter_mut() {
+                        if *b == hdr {
+                            *b = pre;
+                        }
+                    }
+                }
+            }
+            self.blocks[hdr].phis.clear();
+            self.blocks[hdr].body.clear();
+            self.blocks[hdr].term = Some(Term::Ret);
+            preds[hdr].clear();
+            preds[exit_b].retain(|&p| p != hdr);
+            preds[exit_b].push(pre);
+            any = true;
+        }
+
+        if !any {
+            return false;
+        }
+        for inst in &mut self.insts {
+            map_operands(&mut inst.op, |v| resolve(&repl, v));
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        true
+    }
+
+    fn collect_negated_conjuncts(&self, v: V, out: &mut Vec<V>, depth: u8) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let V::Inst(id) = v else { return false };
+        match self.insts[id as usize].op {
+            Op::Bin(Bin::Xor, a, b) => {
+                if self.int_k(b) == Some((1, 1)) {
+                    self.flatten_bool_and(a, out, 0);
+                    true
+                } else if self.int_k(a) == Some((1, 1)) {
+                    self.flatten_bool_and(b, out, 0);
+                    true
+                } else {
+                    false
+                }
+            }
+            Op::Select(cond, t, f) if self.int_k(f) == Some((1, 1)) => {
+                self.flatten_bool_and(cond, out, 0);
+                self.collect_negated_conjuncts(t, out, depth + 1)
+            }
+            Op::Select(cond, t, f) if self.int_k(t) == Some((1, 1)) => {
+                let V::Inst(cid) = cond else { return false };
+                let Op::Bin(Bin::Xor, a, b) = self.insts[cid as usize].op else {
+                    return false;
+                };
+                if self.int_k(b) == Some((1, 1)) {
+                    self.flatten_bool_and(a, out, 0);
+                } else if self.int_k(a) == Some((1, 1)) {
+                    self.flatten_bool_and(b, out, 0);
+                } else {
+                    return false;
+                }
+                self.collect_negated_conjuncts(f, out, depth + 1)
+            }
+            Op::Bin(Bin::Or, a, b) => {
+                self.collect_negated_conjuncts(a, out, depth + 1)
+                    && self.collect_negated_conjuncts(b, out, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    fn flatten_bool_and(&self, v: V, out: &mut Vec<V>, depth: u8) {
+        if depth < 16
+            && let V::Inst(id) = v
+            && let Op::Bin(Bin::And, a, b) = self.insts[id as usize].op
+        {
+            self.flatten_bool_and(a, out, depth + 1);
+            self.flatten_bool_and(b, out, depth + 1);
+            return;
+        }
+        out.push(v);
+    }
+
+    /// Checks that `rlf_v`, after replacing `dx.op.waveReadLaneFirst(118, arg)`
+    /// calls inside `hdr` with `arg`, is structurally equal to loop-invariant `inv_v`.
+    fn strip_rlf_eq(&self, in_hdr: &[bool], rlf_v: V, inv_v: V, depth: u8) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        if let Some(arg) = self.wave_rlf_arg(rlf_v) {
+            return self.strip_rlf_eq(in_hdr, arg, inv_v, depth + 1);
+        }
+        if let V::Inst(ri) = rlf_v
+            && let Op::Select(_, t, f) = &self.insts[ri as usize].op
+            && (self.wave_rlf_arg(*t) == Some(*f) || self.wave_rlf_arg(*f) == Some(*t))
+        {
+            let inner = if self.wave_rlf_arg(*t) == Some(*f) {
+                *f
+            } else {
+                *t
+            };
+            return self.strip_rlf_eq(in_hdr, inner, inv_v, depth + 1);
+        }
+        if let (Some(ka), Some(kb)) = (self.int_k(rlf_v), self.int_k(inv_v)) {
+            return ka == kb;
+        }
+        if let V::Inst(ri) = rlf_v
+            && !in_hdr[ri as usize]
+        {
+            return rlf_v == inv_v;
+        }
+        let (V::Inst(ri), V::Inst(ii)) = (rlf_v, inv_v) else {
+            return rlf_v == inv_v;
+        };
+        if in_hdr[ii as usize] {
+            return false;
+        }
+        match (&self.insts[ri as usize].op, &self.insts[ii as usize].op) {
+            (Op::Cast(ca, xa), Op::Cast(cb, xb)) => {
+                ca == cb && self.strip_rlf_eq(in_hdr, *xa, *xb, depth + 1)
+            }
+            (Op::Extract(xa, ia), Op::Extract(xb, ib)) => {
+                ia == ib && self.strip_rlf_eq(in_hdr, *xa, *xb, depth + 1)
+            }
+            (Op::Bin(oa, la, ra), Op::Bin(ob, lb, rb)) if oa == ob => {
+                let direct = self.strip_rlf_eq(in_hdr, *la, *lb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, *ra, *rb, depth + 1);
+                if direct {
+                    return true;
+                }
+                matches!(oa, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                    && self.strip_rlf_eq(in_hdr, *la, *rb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, *ra, *lb, depth + 1)
+            }
+            (Op::Cmp(pa, la, ra), Op::Cmp(pb, lb, rb)) if pa == pb => {
+                let direct = self.strip_rlf_eq(in_hdr, *la, *lb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, *ra, *rb, depth + 1);
+                if direct {
+                    return true;
+                }
+                matches!(
+                    *pa,
+                    pred::EQ | pred::NE | pred::OEQ | pred::ONE | pred::UEQ | pred::UNE
+                ) && self.strip_rlf_eq(in_hdr, *la, *rb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, *ra, *lb, depth + 1)
+            }
+            (Op::Select(ca, ta, fa), Op::Select(cb, tb, fb)) => {
+                self.strip_rlf_eq(in_hdr, *ca, *cb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, *ta, *tb, depth + 1)
+                    && self.strip_rlf_eq(in_hdr, *fa, *fb, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    fn wave_rlf_arg(&self, v: V) -> Option<V> {
+        let V::Inst(id) = v else { return None };
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return None;
+        };
+        if self.funcs[*f as usize]
+            .name
+            .starts_with("dx.op.waveReadLaneFirst.")
+            && args
+                .first()
+                .is_some_and(|&op| self.int_k(op) == Some((32, 118)))
+        {
+            args.get(1).copied()
+        } else {
+            None
+        }
     }
 
     /// What kind of instruction `i` is for merging.
